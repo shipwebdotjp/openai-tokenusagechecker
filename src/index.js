@@ -30,12 +30,13 @@ const LONG_VALUE_FLAGS = new Set([
   'state-file',
   'output-format',
 ]);
-const LONG_BOOLEAN_FLAGS = new Set(['quiet', 'normal', 'verbose', 'help']);
+const LONG_BOOLEAN_FLAGS = new Set(['quiet', 'normal', 'verbose', 'help', 'version']);
 const NUMERIC_FLAGS = new Set(['tier', 'warn', 'alert']);
 const SHORT_FLAGS = new Map([
   ['o', 'o'],
   ['q', 'quiet'],
   ['h', 'help'],
+  ['v', 'version'],
 ]);
 const NEGATIVE_NUMBER = /^-\d+(?:\.\d+)?$/;
 
@@ -56,8 +57,19 @@ Options:
   --normal                 Table output
   --verbose                Debug output
   -q                       Short form of --quiet
+  --version, -v            Show version
   --help, -h               Show this help
 `;
+
+function readVersion() {
+  try {
+    const pkgPath = fileURLToPath(new URL('../package.json', import.meta.url));
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+    return typeof pkg.version === 'string' && pkg.version ? pkg.version : 'unknown';
+  } catch {
+    return 'unknown';
+  }
+}
 
 class UsageError extends Error {
   constructor(message) {
@@ -192,6 +204,12 @@ async function main() {
       return;
     }
     throw err;
+  }
+
+  if (args.version) {
+    console.log(readVersion());
+    process.exit(0);
+    return;
   }
 
   if (args.help) {
@@ -388,7 +406,7 @@ function isEntryPoint() {
   }
 }
 
-export { parseArgs, fmt, printTable, printOneLine, main };
+export { parseArgs, readVersion, fmt, printTable, printOneLine, main };
 
 if (isEntryPoint()) {
   main().catch(err => {

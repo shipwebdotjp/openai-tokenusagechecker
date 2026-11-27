@@ -44,6 +44,8 @@ openai-tokenusagechecker --project your_project_id
 - `--warn <percent>`: 警告閾値（デフォルト 80）
 - `--alert <percent>`: アラート閾値（デフォルト 95）
 - `--output-format <oneline|table|debug>`: 出力形式 `oneline` 1行でのサマリー表示, `table` 表形式 (デフォルト), `debug` 表に加えてデバッグ情報を出力します。 省略形: `-o`.
+- `--version`: バージョンを表示して終了します。省略形: `-v`。
+- `--help`: 使い方を表示します。省略形: `-h`。
 
 ## 設定ファイルのサンプル
 `config.yml`

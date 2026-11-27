@@ -51,6 +51,8 @@ Main options:
 - `--warn <percent>`: Warning threshold (default 80)
 - `--alert <percent>`: Alert threshold (default 95)
 - `--output-format <oneline|table|debug>`: Output format. `oneline` prints a compact single-line summary, `table` prints a human-friendly table (default), and `debug` prints the table plus additional JSON debug output to stderr. Short form: `-o`.
+- `--version`: Print the version and exit. Short form: `-v`.
+- `--help`: Show the usage summary. Short form: `-h`.
 
 ## Configuration file sample
 `config.yml`

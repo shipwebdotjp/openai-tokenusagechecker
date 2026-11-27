@@ -33,7 +33,7 @@ vi.mock('../src/state.js', () => {
 });
 
 // Import after mocks
-import { parseArgs, fmt, printTable, main } from '../src/index.js';
+import { parseArgs, readVersion, fmt, printTable, main } from '../src/index.js';
 import { loadConfigFile, mergeConfig } from '../src/configLoader.js';
 import { fetchUsageByModelUTC } from '../src/usageClient.js';
 import { aggregateByGroup } from '../src/aggregate.js';
@@ -112,6 +112,19 @@ describe('index utilities', () => {
     process.argv = originalArgv;
   });
 
+  it('parseArgs maps --version and -v to version', () => {
+    const originalArgv = process.argv;
+    process.argv = ['node', 'script', '--version'];
+    expect(parseArgs().version).toBe(true);
+    process.argv = ['node', 'script', '-v'];
+    expect(parseArgs().version).toBe(true);
+    process.argv = originalArgv;
+  });
+
+  it('readVersion returns the package version', () => {
+    expect(readVersion()).toMatch(/^\d+\.\d+\.\d+/);
+  });
+
   it('fmt formats numbers with commas', () => {
     expect(fmt(1234567)).toBe('1,234,567');
   });
@@ -152,6 +165,21 @@ describe('main flow', () => {
   afterEach(() => {
     process.argv = origArgv.slice();
     process.env = { ...origEnv };
+  });
+
+  it('--version prints the version and exits without loading config', async () => {
+    process.argv = ['node', 'script', '--version'];
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {});
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    await main();
+
+    expect(logSpy).toHaveBeenCalledWith(readVersion());
+    expect(exitSpy).toHaveBeenCalledWith(0);
+    expect(loadConfigFile).not.toHaveBeenCalled();
+
+    exitSpy.mockRestore();
+    logSpy.mockRestore();
   });
 
   it('successful run exits with 0 and does not send email', async () => {
