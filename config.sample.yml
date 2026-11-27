@@ -11,10 +11,13 @@ notify:
     smtp:
       host: "YOUR_SMTP_HOST"
       port: 587
-      secure: true
+      secure: false # use secure: true with port 465 for implicit TLS
       auth:
         user: "YOUR_SMTP_USER"
         pass: "YOUR_SMTP_PASSWORD"
+  dedupe:
+    enabled: true
+    state_path: "~/.openai-tokenusagechecker/state.json" # optional
 runtime:
   timezone: "UTC"
   ignore_unknown_models: true

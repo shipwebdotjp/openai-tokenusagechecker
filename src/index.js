@@ -1,28 +1,138 @@
 #!/usr/bin/env node
-import { GROUP_1M, GROUP_10M, getCapsByTier } from './config.js';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath, pathToFileURL } from 'url';
+import { GROUP_1M, GROUP_10M, asBoolean, getCapsByTier } from './config.js';
 import { fetchUsageByModelUTC } from './usageClient.js';
 import { aggregateByGroup } from './aggregate.js';
 import { evaluateStatus } from './evaluate.js';
 import { sendEmail } from './notify.js';
+import {
+  decideNotification,
+  isDedupeEnabled,
+  loadState,
+  markSent,
+  resolveStatePath,
+  saveState,
+  scopeForProject,
+} from './state.js';
 import { loadConfigFile, mergeConfig } from './configLoader.js';
 import Table from 'cli-table3';
 
+const LONG_VALUE_FLAGS = new Set([
+  'project',
+  'tier',
+  'warn',
+  'alert',
+  'email',
+  'config',
+  'admin-key',
+  'state-file',
+  'output-format',
+]);
+const LONG_BOOLEAN_FLAGS = new Set(['quiet', 'normal', 'verbose', 'help']);
+const NUMERIC_FLAGS = new Set(['tier', 'warn', 'alert']);
+const SHORT_FLAGS = new Map([
+  ['o', 'o'],
+  ['q', 'quiet'],
+  ['h', 'help'],
+]);
+const NEGATIVE_NUMBER = /^-\d+(?:\.\d+)?$/;
 
-function parseArgs() {
+const USAGE = `Usage: openai-tokenusagechecker [options]
+
+Options:
+  --project <project_id>   Project ID to monitor (default: whole organization)
+  --config <path>          Configuration file path (default: ./config.yml)
+  --admin-key <key>        Admin key (prefer OPENAI_ADMIN_KEY or a 0600 config file)
+  --email <addr>           Notification email recipient
+  --state-file <path>      Notification dedupe state file
+  --tier <n>               Tier (integer >= 1)
+  --warn <percent>         Warning threshold (default 80)
+  --alert <percent>        Alert threshold (default 95)
+  --output-format <fmt>    oneline, table, or debug
+  -o <fmt>                 Short form of --output-format
+  --quiet                  Compact one-line output
+  --normal                 Table output
+  --verbose                Debug output
+  -q                       Short form of --quiet
+  --help, -h               Show this help
+`;
+
+class UsageError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'UsageError';
+    this.exitCode = 1;
+  }
+}
+
+function fail(message) {
+  throw new UsageError(message);
+}
+
+function missingValue(key) {
+  return new UsageError(`Option --${key} requires a value`);
+}
+
+function parseArgs(argv = process.argv) {
   const args = {};
-  const argvLocal = process.argv;
-  for (let i = 2; i < argvLocal.length; i++) {
-    const a = argvLocal[i];
-    if (a.startsWith('--')) {
-      const key = a.slice(2);
-      // treat next token as value only if it doesn't start with '-' (single or double dash)
-      const val = argvLocal[i+1] && !argvLocal[i+1].startsWith('-') ? argvLocal[++i] : true;
-      args[key] = val;
-    } else if (a.startsWith('-')) {
-      // support short flags like -o table or -q
-      const key = a.slice(1);
-      const val = argvLocal[i+1] && !argvLocal[i+1].startsWith('-') ? argvLocal[++i] : true;
-      args[key] = val;
+  for (let i = 2; i < argv.length; i++) {
+    const token = argv[i];
+
+    if (token.startsWith('--')) {
+      const body = token.slice(2);
+      if (!body) throw new UsageError('Unknown option: --');
+      const eq = body.indexOf('=');
+      const key = eq === -1 ? body : body.slice(0, eq);
+      const inlineValue = eq === -1 ? undefined : body.slice(eq + 1);
+
+      if (LONG_VALUE_FLAGS.has(key)) {
+        let value;
+        if (inlineValue !== undefined) {
+          if (inlineValue === '') throw missingValue(key);
+          value = inlineValue;
+        } else {
+          const next = argv[i + 1];
+          const takesNext =
+            next !== undefined &&
+            (!next.startsWith('-') || (NUMERIC_FLAGS.has(key) && NEGATIVE_NUMBER.test(next)));
+          if (!takesNext) throw missingValue(key);
+          value = next;
+          i++;
+        }
+        args[key] = value;
+        continue;
+      }
+
+      if (LONG_BOOLEAN_FLAGS.has(key)) {
+        if (inlineValue !== undefined) {
+          throw new UsageError(`Option --${key} does not take a value`);
+        }
+        args[key] = true;
+        continue;
+      }
+
+      throw new UsageError(`Unknown option: --${key}`);
+    }
+
+    if (token.startsWith('-')) {
+      const key = token.slice(1);
+      if (!SHORT_FLAGS.has(key)) {
+        throw new UsageError(`Unknown option: ${token}`);
+      }
+      const mapped = SHORT_FLAGS.get(key);
+      if (mapped === 'o') {
+        const next = argv[i + 1];
+        if (next === undefined || next.startsWith('-')) {
+          throw new UsageError('Option -o requires a value');
+        }
+        args.o = next;
+        i++;
+      } else {
+        args[mapped] = true;
+      }
+      continue;
     }
   }
   return args;
@@ -57,45 +167,145 @@ function printOneLine(rows) {
   console.log(status);
 }
 
+function normalizeRecipients(value) {
+  if (value === undefined || value === null) return [];
+  const items = Array.isArray(value) ? value : [value];
+  const recipients = [];
+  for (const item of items) {
+    if (typeof item !== 'string') continue;
+    for (const part of item.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) recipients.push(trimmed);
+    }
+  }
+  return recipients;
+}
+
 async function main() {
-  const args = parseArgs();
-  const fileConf = loadConfigFile(args.config || process.env.CONFIG_PATH || './config.yml');
-  const merged = mergeConfig(fileConf, args);
-
-  const project = merged.project || args.project;
-  const tier = Number(merged.tier || 1);
-  const warn = Number(merged.warn ?? merged.thresholds?.warn ?? 80);
-  const alert = Number(merged.alert ?? merged.thresholds?.alert ?? 95);
-  const email = merged.email || (merged.notify?.email?.to ? merged.notify.email.to.join(',') : undefined) || args.email;
-  const apiKey = process.env.OPENAI_ADMIN_KEY || merged.admin_key || args['admin-key'];
-  // Determine output format. Priority:
-  // 1) CLI --output-format or -o
-  // 2) config.yml output.format
-  // 3) legacy config.display.level
-  // 4) legacy CLI flags --quiet/--normal/--verbose
-  const rawFormat =
-    args['output-format'] ||
-    args.o ||
-    merged.output?.format ||
-    merged.display?.level ||
-    (args.quiet ? 'oneline' : args.verbose ? 'debug' : args.normal ? 'table' : undefined);
-  const outputFormat = (rawFormat || 'table').toString();
-
-  const allowedFormats = new Set(['oneline', 'table', 'debug']);
-  if (!allowedFormats.has(outputFormat)) {
-    console.error('Invalid output format:', outputFormat, 'Allowed: oneline, table, debug');
-    process.exit(1);
+  let args;
+  try {
+    args = parseArgs();
+  } catch (err) {
+    if (err instanceof UsageError) {
+      console.error(err.message);
+      process.exit(1);
+      return;
+    }
+    throw err;
   }
 
-  if (!apiKey) { console.error('Missing admin_key'); process.exit(1); }
-
-  const now = new Date();
-  const start = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), 0, 0, 0) / 1000;
-  const end = Math.floor(Date.now() / 1000);
-
-  const caps = getCapsByTier(tier);
+  if (args.help) {
+    console.log(USAGE);
+    process.exit(0);
+    return;
+  }
 
   try {
+    const configPath = args.config || process.env.CONFIG_PATH || './config.yml';
+    const configRequired = Boolean(args.config || process.env.CONFIG_PATH);
+    let fileConf;
+    try {
+      fileConf = loadConfigFile(configPath, { required: configRequired });
+    } catch (err) {
+      fail(err.message ?? String(err));
+    }
+    const merged = mergeConfig(fileConf, args);
+
+    const project = merged.project;
+    if (project !== undefined && (typeof project !== 'string' || project.trim() === '')) {
+      fail(`Invalid project: ${JSON.stringify(project)}. project must be a non-empty string.`);
+    }
+
+    const tier = Number(merged.tier ?? 1);
+    if (!Number.isInteger(tier) || tier < 1) {
+      fail(`Invalid tier: ${JSON.stringify(merged.tier)}. tier must be an integer >= 1.`);
+    }
+
+    const warn = Number(merged.warn ?? merged.thresholds?.warn ?? 80);
+    const alert = Number(merged.alert ?? merged.thresholds?.alert ?? 95);
+    if (!Number.isFinite(warn) || warn < 0 || warn > 100) {
+      fail(`Invalid warn threshold: ${JSON.stringify(merged.warn ?? merged.thresholds?.warn)}. Must be a number between 0 and 100.`);
+    }
+    if (!Number.isFinite(alert) || alert < 0 || alert > 100) {
+      fail(`Invalid alert threshold: ${JSON.stringify(merged.alert ?? merged.thresholds?.alert)}. Must be a number between 0 and 100.`);
+    }
+    if (warn > alert) {
+      fail(`Invalid thresholds: warn (${warn}) must be <= alert (${alert}).`);
+    }
+
+    const argApiKey = typeof args['admin-key'] === 'string' ? args['admin-key'] : undefined;
+    const apiKey = process.env.OPENAI_ADMIN_KEY || merged.admin_key || argApiKey;
+    if (argApiKey) {
+      console.error(
+        'Warning: --admin-key exposes the key to other local processes (ps), shell history, and CI logs; ' +
+        'prefer OPENAI_ADMIN_KEY or a config file with mode 0600.'
+      );
+    }
+    if (!apiKey) fail('Missing admin_key');
+
+    // Determine output format. Priority:
+    // 1) CLI --output-format or -o
+    // 2) config.yml output.format
+    // 3) legacy config.display.level
+    // 4) legacy CLI flags --quiet/--normal/--verbose
+    const rawFormat =
+      args['output-format'] ||
+      args.o ||
+      merged.output?.format ||
+      merged.display?.level ||
+      (args.quiet ? 'oneline' : args.verbose ? 'debug' : args.normal ? 'table' : undefined);
+    const outputFormat = (rawFormat || 'table').toString();
+
+    const allowedFormats = new Set(['oneline', 'table', 'debug']);
+    if (!allowedFormats.has(outputFormat)) {
+      fail(`Invalid output format: ${outputFormat}. Allowed: oneline, table, debug`);
+    }
+
+    let recipients = normalizeRecipients(merged.email);
+    if (recipients.length === 0) {
+      recipients = normalizeRecipients(merged.notify?.email?.to);
+    }
+
+    const smtpConfig = merged.notify?.email?.smtp || {};
+    const secure = asBoolean(smtpConfig.secure, false);
+    let port;
+    if (smtpConfig.port === undefined || smtpConfig.port === null || smtpConfig.port === '') {
+      port = secure ? 465 : 587;
+    } else {
+      port = Number(smtpConfig.port);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        fail(`Invalid SMTP port: ${JSON.stringify(smtpConfig.port)}. port must be an integer between 1 and 65535.`);
+      }
+    }
+    const authUser = smtpConfig.auth?.user;
+    const authPass = smtpConfig.auth?.pass;
+    const smtp = {
+      host: typeof smtpConfig.host === 'string' && smtpConfig.host ? smtpConfig.host : 'localhost',
+      port,
+      secure,
+      connectionTimeout: 15_000,
+      greetingTimeout: 15_000,
+      socketTimeout: 20_000,
+    };
+    if (
+      typeof authUser === 'string' && authUser.trim() !== '' &&
+      typeof authPass === 'string' && authPass.trim() !== ''
+    ) {
+      smtp.auth = { user: authUser, pass: authPass };
+    }
+    const configuredFrom = merged.notify?.email?.from;
+    const from =
+      (typeof configuredFrom === 'string' && configuredFrom.trim() !== '' ? configuredFrom : undefined) ||
+      smtp.auth?.user ||
+      recipients[0];
+
+    const now = new Date();
+    const start = Math.floor(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()) / 1000);
+    let end = Math.floor(now.getTime() / 1000);
+    if (end <= start) end = start + 1;
+
+    const caps = getCapsByTier(tier);
+
     const byModel = await fetchUsageByModelUTC({ project, startTimeSec: start, endTimeSec: end, apiKey });
     const groups = aggregateByGroup(byModel);
     const { rows, exitCode } = evaluateStatus(groups, caps, { warn, alert });
@@ -110,26 +320,79 @@ async function main() {
       console.error('DEBUG rows:', JSON.stringify(rows, null, 2));
     }
 
-    if (exitCode > 0 && email) {
-      const to = email.split(',');
-      const smtp = {
-        host: merged.notify?.email?.smtp?.host || 'localhost',
-        port: Number(merged.notify?.email?.smtp?.port || 587),
-        secure: (merged.notify?.email?.smtp?.secure === 'true') || false,
-        auth: { user: merged.notify?.email?.smtp?.auth?.user, pass: merged.notify?.email?.smtp?.auth?.pass }
-      };
-      const subject = `[Token Usage] status=${rows.map(r=>r.status).join(',')}`;
-      const text = rows.map(r => `${r.group}: ${r.total}/${r.cap} (${r.usagePct}) status=${r.status}`).join('\n');
-      await sendEmail({ smtp, to, subject, text });
+    if (exitCode > 0 && recipients.length === 0 && (merged.email !== undefined || merged.notify?.email !== undefined)) {
+      console.error('Warning: notification email configured but no valid recipient; skipping email.');
+    }
+
+    if (exitCode > 0 && recipients.length > 0) {
+      const dedupeEnabled = isDedupeEnabled(merged);
+      const scope = scopeForProject(project);
+      let statePath;
+      let state;
+      let shouldSend = true;
+      let levelsToMark = [];
+
+      if (dedupeEnabled) {
+        statePath = resolveStatePath(merged, args);
+        state = await loadState(statePath);
+        const decision = decideNotification(rows, state, scope, now);
+        shouldSend = decision.send;
+        levelsToMark = decision.levels;
+      }
+
+      if (shouldSend) {
+        const subject = `[Token Usage] status=${rows.map(r=>r.status).join(',')}`;
+        const text = rows.map(r => `${r.group}: ${r.total}/${r.cap} (${r.usagePct}) status=${r.status}`).join('\n');
+        await sendEmail({ smtp, to: recipients, subject, text, from });
+
+        if (dedupeEnabled && levelsToMark.length > 0) {
+          markSent(state, scope, levelsToMark, now);
+          try {
+            await saveState(statePath, state);
+          } catch (err) {
+            console.error(`Warning: failed to save notification state ${statePath}: ${err.message ?? err}`);
+          }
+        }
+      }
     }
 
     process.exit(exitCode);
+    return;
   } catch (err) {
+    if (err instanceof UsageError || err?.exitCode === 1) {
+      console.error(err.message ?? err);
+      process.exit(1);
+      return;
+    }
     console.error('Error:', err.message ?? err);
     process.exit(2);
+    return;
+  }
+}
+
+function isEntryPoint() {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    const modulePath = fileURLToPath(import.meta.url);
+    const entryPath = path.resolve(entry);
+    const moduleReal = fs.existsSync(modulePath) ? fs.realpathSync(modulePath) : modulePath;
+    const entryReal = fs.existsSync(entryPath) ? fs.realpathSync(entryPath) : entryPath;
+    const samePath = process.platform === 'win32'
+      ? moduleReal.toLowerCase() === entryReal.toLowerCase()
+      : moduleReal === entryReal;
+    if (samePath) return true;
+    return pathToFileURL(entryReal).href === pathToFileURL(moduleReal).href;
+  } catch {
+    return false;
   }
 }
 
 export { parseArgs, fmt, printTable, printOneLine, main };
 
-if (import.meta.url === `file://${process.argv[1]}`) main();
+if (isEntryPoint()) {
+  main().catch(err => {
+    console.error('Error:', err.message ?? err);
+    process.exit(2);
+  });
+}

@@ -52,10 +52,24 @@ export function groupForModel(model) {
   return MODEL_GROUP_MAP.get(model) || null;
 }
 
+export function asBoolean(value, defaultValue) {
+  if (typeof value === 'boolean') return value;
+  if (value === 1 || value === 0) return value === 1;
+  if (typeof value === 'string') {
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'true' || normalized === '1') return true;
+    if (normalized === 'false' || normalized === '0') return false;
+  }
+  return defaultValue;
+}
+
 export function getCapsByTier(tier) {
+  if (!Number.isInteger(tier) || tier < 1) {
+    throw new RangeError(`Invalid tier: ${tier}. tier must be an integer >= 1.`);
+  }
   const low = { [GROUP_1M]: 250_000, [GROUP_10M]: 2_500_000 };
   const high = { [GROUP_1M]: 1_000_000, [GROUP_10M]: 10_000_000 };
-  return (tier === 1 || tier === 2) ? low : high;
+  return tier <= 2 ? low : high;
 }
 
 

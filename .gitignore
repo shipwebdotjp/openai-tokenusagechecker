@@ -2,4 +2,9 @@ node_modules/
 doc/
 .env
 config.yml
+config.yaml
+config.json
+state.json
+*.log
+.DS_Store
 HOW_TO_PUBLISH.md

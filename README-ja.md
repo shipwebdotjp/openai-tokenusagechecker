@@ -37,8 +37,9 @@ openai-tokenusagechecker --project your_project_id
 主なオプション:
 - `--project <project_id>`: 監視対象のプロジェクトID。省略可能です。省略した場合は organization 全体の使用量を取得します。
 - `--config <path>`: 設定ファイルのパス（デフォルト: `./config.yml`）
-- `--admin-key <key>`: 管理キーを直接指定（環境変数 `OPENAI_ADMIN_KEY` の代替）
+- `--admin-key <key>`: 管理キーを直接指定（環境変数 `OPENAI_ADMIN_KEY` の代替）。キーは他のローカルプロセスから見えるほか、シェル履歴や CI ログに残る可能性があります。`OPENAI_ADMIN_KEY` またはパーミッション 0600 の設定ファイルの利用を推奨します。
 - `--email <addr>`: 通知先メールアドレス（設定ファイルの notify.email.to を上書き）
+- `--state-file <path>`: 通知の重複抑制状態ファイル（デフォルト: `~/.openai-tokenusagechecker/state.json`）
 - `--tier <1|2|...>`: あなたのtier 
 - `--warn <percent>`: 警告閾値（デフォルト 80）
 - `--alert <percent>`: アラート閾値（デフォルト 95）
@@ -60,10 +61,13 @@ notify:
     smtp:
       host: "YOUR_SMTP_HOST"
       port: 587
-      secure: true
+      secure: false # 暗号化（implicit TLS）を使う場合は port 465 と secure: true
       auth:
         user: "YOUR_SMTP_USER"
         pass: "YOUR_SMTP_PASSWORD"
+  dedupe:
+    enabled: true
+    state_path: "~/.openai-tokenusagechecker/state.json" # optional
 runtime:
   timezone: "UTC"
   ignore_unknown_models: true
@@ -80,7 +84,19 @@ openai-tokenusagechecker --config /path/to/config.yml
 
 ## 通知
 
-しきい値を超えた場合にメールで通知できます。SMTP 設定は設定ファイルの `notify.email.smtp` を使います。
+しきい値を超えた場合にメールで通知できます。SMTP 設定は設定ファイルの `notify.email.smtp` を使います。`secure: true` の場合は implicit TLS（通常は port 465）で接続し、`secure: false` の場合の既定ポートは 587 です。`notify.email.to` は単一アドレスまたはアドレスのリストを受け付けます。
+
+cron などで頻繁に実行しても同じ通知が繰り返されないよう、UTC の1日単位で重複を抑制します。
+
+- `warn` 通知は1日1回まで
+- `alert` 通知（ステータス `ALERT` / `OVER`）は1日1回まで
+- 同じ実行で warn と alert に到達した場合は1通にまとめ、両方を送信済みとして記録
+- warn 送信後に alert に到達した場合は、あらためて1通送信。alert 送信後はその日の通知を打ち切る
+- 日付は UTC 0時でリセット（使用量の集計期間と同じ）
+
+状態はプロジェクト単位（`--project` 省略時は `org`）で `~/.openai-tokenusagechecker/state.json` に保存します。保存先は `notify.dedupe.state_path` または `--state-file` で変更でき、`notify.dedupe.enabled: false` で無効化できます。
+
+状態ファイルはローカルに保存されるため、複数ホストや一時的なコンテナで実行する場合は、共有または永続ボリュームを利用してください。
 
 # 表示例
 ## quiet
